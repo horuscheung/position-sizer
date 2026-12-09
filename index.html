@@ -387,7 +387,7 @@ function buildSheet() {
         </div>`;
       list.appendChild(form);
       form.querySelector('#customContract').addEventListener('input', () => { customContractVal = form.querySelector('#customContract').value; calc(); updateSheetHero(); });
-      form.querySelector('#customQuote').addEventListener('change', () => { customQuoteVal = form.querySelector('#customQuote').value; $('fxInput').value = ''; convManual = false; calc(); updateSheetHero(); });
+      form.querySelector('#customQuote').addEventListener('change', () => { customQuoteVal = form.querySelector('#customQuote').value; manualFx = null; calc(); updateSheetHero(); });
     }
   }
   if (searching && !list.children.length) {
@@ -409,8 +409,7 @@ function updateSheetHero() {
 function selectMarket(k) {
   currentSym = k;
   $('chip').textContent = `${k} ▾`;
-  $('fxInput').value = '';
-  convManual = false;
+  manualFx = null;
   $('liveBtn').style.display = livePriceSource(k) ? '' : 'none';
   buildSheet();
   updateSheetHero();
@@ -494,22 +493,15 @@ function syncPresets() {
 // ---------- FX rate auto-fetch (no API key required) ----------
 // Primary: api.frankfurter.dev (ECB reference; the legacy .app domain breaks on HTTPS origins).
 // Secondary: open.er-api.com. Falls back to manual input when both fail or offline.
-const rateCache = {};
-const ratePending = {};
-let convManual = false;
-let fetchToken = 0;
+const rateCache = new Map();
+const ratePending = new Set();
+let manualFx = null;
+
+function rateKey(from, to) { return from + '_' + to; }
+function validRate(n) { return Number.isFinite(n) && n > 0; }
 
 function manualRateHint(from, to) {
   return `AUTO RATE UNAVAILABLE — ENTER CURRENT ${from}${to} PRICE MANUALLY`;
-}
-
-function applyAutoRate(rate) {
-  if (convManual && +$('fxInput').value > 0) return;
-  const v = (+rate).toPrecision(6);
-  setFxHint('AUTO · ECB REFERENCE RATE — TYPE TO OVERRIDE');
-  if ($('fxInput').value === v) return;
-  $('fxInput').value = v;
-  calc();
 }
 
 function setFxHint(t) { const h = $('fxHint'); h.textContent = t; h.style.display = t ? '' : 'none'; }
@@ -518,55 +510,74 @@ async function fetchRateFromApis(from, to) {
   try {
     const r = await fetch(`https://api.frankfurter.dev/v1/latest?base=${from}&symbols=${to}`);
     const j = await r.json();
-    if (j && j.rates && j.rates[to] > 0) return j.rates[to];
+    const rate = Number(j?.rates?.[to]);
+    if (validRate(rate)) return rate;
   } catch (e) { /* try secondary */ }
   const r = await fetch(`https://open.er-api.com/v6/latest/${from}`);
   const j = await r.json();
-  if (j && j.rates && j.rates[to] > 0) return j.rates[to];
+  const rate = Number(j?.rates?.[to]);
+  if (validRate(rate)) return rate;
   throw new Error('no rate');
 }
 
-function autoFetchRate(from, to) {
-  const key = `${from}_${to}`;
-  if (rateCache[key]) { applyAutoRate(rateCache[key]); return; }
-  if (ratePending[key]) return;
-  ratePending[key] = true;
-  const token = ++fetchToken;
-  setFxHint('FETCHING RATE…');
-  fetchRateFromApis(from, to)
-    .then(rate => {
-      delete ratePending[key];
-      rateCache[key] = rate;
-      if (token === fetchToken) applyAutoRate(rate);
-    })
-    .catch(() => {
-      delete ratePending[key];
-      if (token === fetchToken) setFxHint(manualRateHint(from, to));
-    });
+function activeFxKey() {
+  return rateKey(getSpec().quote, $('acctCcy').value);
 }
 
-function updateConvUI() {
-  const spec = getSpec();
-  const acct = $('acctCcy').value;
+function derivedFxRate(acct, entry) {
+  return /^USD/.test(currentSym) && acct === 'USD' && validRate(entry) ? 1 / entry : NaN;
+}
 
+function autoFetchRate(from, to, key) {
+  if (ratePending.has(key)) return;
+  ratePending.add(key);
+  fetchRateFromApis(from, to).then(rate => {
+    ratePending.delete(key);
+    rateCache.set(key, rate);
+    // A late response may fill its own cache, but never another pair's input.
+    if (activeFxKey() === key) calc();
+  }, () => {
+    ratePending.delete(key);
+    if (activeFxKey() === key && manualFx?.key !== key &&
+        !validRate(derivedFxRate(to, +$('entry').value))) {
+      setFxHint(manualRateHint(from, to));
+    }
+  });
+}
+
+function updateConvUI(spec, acct, entry) {
+  const input = $('fxInput');
   if (spec.quote === acct) {
     $('fxRow').style.display = 'none';
+    input.value = '';
     setFxHint('');
-    return;
+    return 1;
   }
   $('fxRow').style.display = '';
   $('fxLabel').textContent = `FX RATE · 1 ${spec.quote} → ${acct}`;
 
-  if (convManual && +$('fxInput').value > 0) { setFxHint('MANUAL RATE — SWITCH MARKET TO RESET'); return; }
-
-  // USD-base pairs: quote→USD rate derives directly from 1/entry (intraday-accurate, no network)
-  const usdBase = /^USD/.test(currentSym) && acct === 'USD';
-  if (usdBase && +$('entry').value > 0) {
-    $('fxInput').value = (1 / +$('entry').value).toPrecision(6);
-    setFxHint('AUTO · 1 ÷ ENTRY (USD-BASE PAIR)');
-  } else {
-    autoFetchRate(spec.quote, acct);
+  const key = rateKey(spec.quote, acct);
+  if (manualFx?.key === key) {
+    setFxHint('MANUAL RATE — SWITCH MARKET TO RESET');
+    return +input.value;
   }
+
+  // USD-base pairs can derive a rate directly from the entered price.
+  const derived = derivedFxRate(acct, entry);
+  const cached = rateCache.get(key);
+  const rate = validRate(derived) ? derived : cached;
+  if (validRate(rate)) {
+    input.value = rate.toPrecision(6);
+    setFxHint(validRate(derived)
+      ? 'AUTO · 1 ÷ ENTRY (USD-BASE PAIR)'
+      : 'AUTO · REFERENCE RATE — TYPE TO OVERRIDE');
+    return rate;
+  }
+
+  input.value = '';
+  setFxHint('FETCHING RATE…');
+  autoFetchRate(spec.quote, acct, key);
+  return NaN;
 }
 
 // ---------- Calculation ----------
@@ -584,7 +595,6 @@ function resetOutputs(msg) {
 }
 
 function calc() {
-  updateConvUI();
   const spec = getSpec();
   const acct = $('acctCcy').value;
   const balance = +$('balance').value;
@@ -594,11 +604,11 @@ function calc() {
   const riskAmt = balance * (+$('riskValue').value) / 100;
   $('riskEq').textContent = balance > 0 && riskAmt > 0 ? `= ${fmt(riskAmt)} ${acct}` : '';
 
-  const conv = spec.quote === acct ? 1 : +$('fxInput').value;
+  const conv = updateConvUI(spec, acct, entry);
 
   if (!(balance > 0) || !(riskAmt > 0) || !(entry > 0) || !(stop > 0)) { resetOutputs(); return; }
   if (entry === stop) { resetOutputs('ENTRY = STOP — NO DISTANCE'); return; }
-  if (!(conv > 0)) { resetOutputs('ENTER FX RATE BELOW'); return; }
+  if (!validRate(conv)) { resetOutputs('WAIT FOR FX RATE OR ENTER IT BELOW'); return; }
   if (!(spec.contract > 0)) { resetOutputs('CONTRACT SIZE MUST BE > 0'); return; }
 
   const dist = Math.abs(entry - stop);
@@ -642,9 +652,9 @@ function calc() {
 $('liveBtn').addEventListener('click', pullLivePrice);
 $('liveBtn').style.display = livePriceSource(currentSym) ? '' : 'none';
 $('riskValue').addEventListener('input', syncPresets);
-// Set the manual flag before recalculating, so calc() does not overwrite the typed rate
-$('fxInput').addEventListener('input', () => { convManual = true; calc(); });
-$('acctCcy').addEventListener('change', () => { $('fxInput').value = ''; convManual = false; calc(); });
+// Scope an explicitly typed rate to the currently selected currencies.
+$('fxInput').addEventListener('input', () => { manualFx = { key: activeFxKey() }; calc(); });
+$('acctCcy').addEventListener('change', () => { manualFx = null; calc(); });
 
 buildSheet();
 calc();
